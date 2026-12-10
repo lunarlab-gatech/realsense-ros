@@ -148,6 +148,10 @@ class TestRun(CameraTestCase):
     def test_a_camera_that_will_not_stop_is_killed(self):
         self.assertEqual(1, self.run_camera({"CNEXUS_TEST_STUCK": "1"}, terms=[0.5], stop_wait=0.5))
         self.assertEqual("still running after 0.5 s: killed the camera", self.output.getvalue().splitlines()[-1])
+        # The node itself is killed too, not only ros2 run, which started it
+        node = int(next(line for line in self.logged() if line.startswith("node=")).split("=")[1])
+        with self.assertRaises(ProcessLookupError):
+            os.kill(node, 0)
 
     def test_a_camera_that_exits_by_itself(self):
         self.assertEqual(4, self.run_camera({"CNEXUS_TEST_EARLY": "4"}))

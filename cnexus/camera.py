@@ -116,12 +116,15 @@ class CameraLauncher:
         return environment
 
     def request_stop(self, number: int, frame: Any) -> None:
-        """Signal handler: sends the camera one Ctrl-C, however many stop signals arrive."""
+        """
+        Signal handler: sends the camera one Ctrl-C, however many stop signals arrive, to its whole process group
+        as a terminal does, since ``ros2 run`` starts the node as its own child and only the node stops on it.
+        """
         if self.stopping:
             return
         self.stopping = True
         self.report("stopping the camera")
-        self.process.send_signal(signal.SIGINT)
+        os.killpg(self.process.pid, signal.SIGINT)
 
     def run(self) -> int:
         """
@@ -143,7 +146,7 @@ class CameraLauncher:
                 try:
                     self.process.wait(self.stop_wait)
                 except subprocess.TimeoutExpired:
-                    self.process.kill()
+                    os.killpg(self.process.pid, signal.SIGKILL)
                     self.process.wait()
                     self.report(f"still running after {self.stop_wait:g} s: killed the camera")
                     return 1

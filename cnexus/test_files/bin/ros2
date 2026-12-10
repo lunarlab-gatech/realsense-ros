@@ -1,0 +1,3 @@
+#!/bin/sh
+# Stands in for ros2 with the tests' own Python, keeping this process
+exec "$CNEXUS_TEST_PYTHON" "$(dirname "$0")/../fake_ros2.py" "$@"

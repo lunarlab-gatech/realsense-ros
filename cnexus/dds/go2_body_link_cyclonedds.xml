@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!-- CycloneDDS 0.10 (Unitree's build on the Orin) on the Go2's body link: the Orin's internal Ethernet
+     (eth0, 192.168.123.0/24) to Unitree's own body computer, which publishes /utlidar/* only there.
+     Pinning DDS to this link keeps it from choosing Wi-Fi or Tailscale, so the body's topics are found. -->
+<CycloneDDS xmlns="https://cdds.io/config">
+    <Domain Id="any">
+        <General>
+            <Interfaces>
+                <NetworkInterface name="eth0" priority="default" multicast="default" />
+            </Interfaces>
+            <AllowMulticast>spdp</AllowMulticast>
+        </General>
+    </Domain>
+</CycloneDDS>

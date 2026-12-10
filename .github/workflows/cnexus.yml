@@ -1,0 +1,23 @@
+name: cnexus tests
+
+on:
+  push:
+    paths: ['cnexus/**', '.github/workflows/cnexus.yml']
+  pull_request:
+    paths: ['cnexus/**', '.github/workflows/cnexus.yml']
+
+jobs:
+  camera-launcher:
+    # The Go2's system Python is 3.8; the launcher must keep running there
+    runs-on: ubuntu-22.04
+    strategy:
+      matrix:
+        python: ['3.8', '3.10']
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python }}
+    - name: Run the camera launcher's tests
+      working-directory: cnexus
+      run: python -m unittest -v test_camera

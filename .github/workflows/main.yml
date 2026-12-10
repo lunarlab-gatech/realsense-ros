@@ -22,7 +22,7 @@ jobs:
       run: |
         apt-get update -qq
         apt-get install -y -qq curl gnupg lsb-release
-        curl -sSfL https://librealsense.realsenseai.com/Debian/librealsense.pgp | gpg --dearmor > /usr/share/keyrings/librealsense.gpg
+        curl -sSfL https://librealsense.realsenseai.com/Debian/librealsenseai.asc | gpg --dearmor > /usr/share/keyrings/librealsense.gpg
         echo "deb [signed-by=/usr/share/keyrings/librealsense.gpg] https://librealsense.realsenseai.com/Debian/apt-repo $(lsb_release -cs) main" \
           > /etc/apt/sources.list.d/librealsense.list
         apt-get update -qq

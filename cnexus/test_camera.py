@@ -95,13 +95,6 @@ class TestCommand(CameraTestCase):
                                         "-r '/camera/color/camera_info:=/Robot 1/camera_info' "
                                         "-r '/camera/aligned_depth_to_color/image_raw:=/Robot 1/depth'"))
 
-    def test_conda_and_asan_options_are_left_out(self):
-        with mock.patch.dict(os.environ, {"PATH": "/home/u/miniconda3/envs/cn/bin:/opt/miniforge3/bin:/usr/bin:/bin",
-                                          "CONDA_PREFIX": "/home/u/miniconda3/envs/cn", "CONDA_DEFAULT_ENV": "cn",
-                                          "ASAN_OPTIONS": "x" * 10, "HOME": "/home/u"}, clear=True):
-            self.assertEqual({"PATH": "/usr/bin:/bin", "HOME": "/home/u"}, self.launcher().environment())
-
-
 class TestRun(CameraTestCase):
     """Runs the launcher with a fake ros2, stopped by SIGTERM as systemd stops a job."""
 
@@ -127,13 +120,15 @@ class TestRun(CameraTestCase):
     def test_a_stop_reaches_the_camera_once_and_it_closes(self):
         before = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
         # The second SIGTERM arrives while it is still stopping, and must not interrupt it again
-        self.assertEqual(0, self.run_camera({"CNEXUS_TEST_SHOW": "FROM_FOXY,ROS_DOMAIN_ID", "CNEXUS_TEST_STOP_S": "0.6",
-                                             "CNEXUS_TEST_EXIT": "0"}, terms=[1.0, 1.2]))
+        self.assertEqual(0, self.run_camera({"CNEXUS_TEST_SHOW": "FROM_FOXY,ROS_DOMAIN_ID,CONDA_PREFIX",
+                                             "CNEXUS_TEST_STOP_S": "0.6", "CNEXUS_TEST_EXIT": "0",
+                                             "CONDA_PREFIX": "/home/u/miniconda3/envs/cn"}, terms=[1.0, 1.2]))
         logged = self.logged()
         self.assertTrue(logged[0].startswith("ros2 run realsense2_camera realsense2_camera_node --ros-args "))
-        self.assertEqual(["FROM_FOXY=1", "ROS_DOMAIN_ID=0"], logged[1:3])
+        # The camera runs without conda
+        self.assertEqual(["FROM_FOXY=1", "ROS_DOMAIN_ID=0", "CONDA_PREFIX=<unset>"], logged[1:4])
         # Its own process group: a terminal's Ctrl-C must not reach it a second time
-        self.assertNotEqual(f"group={os.getpgrp()}", logged[3])
+        self.assertNotEqual(f"group={os.getpgrp()}", logged[4])
         self.assertEqual(["starting the Go2 camera: 848x480 at 15 fps", "stopping the camera",
                           "camera stopped"], self.output.getvalue().splitlines())
         self.assertEqual(before, (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)))

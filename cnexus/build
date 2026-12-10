@@ -1,0 +1,121 @@
+#!/usr/bin/python3
+from pathlib import Path
+from ros_environment import RosEnvironment
+from typing import ClassVar, List, Optional, TextIO, Tuple
+import argparse
+import shutil
+import subprocess
+import sys
+
+
+class BuildError(Exception):
+    """This robot lacks something the build needs."""
+
+
+class WorkspaceBuilder:
+    """
+    Builds the colcon workspace holding this checkout against the robot's system librealsense, as
+    constellation-nexus does after moving the checkout to a new commit. ROS ships older librealsense headers
+    that colcon would otherwise find first, so the system's headers are linked into the workspace's build folder
+    and put ahead of them.
+
+    Attributes:
+        workspace: The colcon workspace, whose ``src`` holds this checkout.
+        ros_setup: The ROS distribution's setup file, sourced before colcon.
+        headers: The system's librealsense headers folder.
+        lib_root: Where the system's per-architecture library folders, with librealsense's CMake files, are.
+        output: Where progress and refusals are written.
+    """
+
+    packages: ClassVar[Tuple[str, ...]] = ("realsense2_camera", "realsense2_camera_msgs", "realsense2_description")
+
+    workspace: Path
+    ros_setup: Path
+    headers: Path
+    lib_root: Path
+    output: TextIO
+
+    def __init__(self, workspace: Path, ros_setup: Path, headers: Path = Path("/usr/include/librealsense2"),
+                 lib_root: Path = Path("/usr/lib"), output: TextIO = sys.stdout):
+        self.workspace = workspace
+        self.ros_setup = ros_setup
+        self.headers = headers
+        self.lib_root = lib_root
+        self.output = output
+
+    def cmake_dir(self) -> Path:
+        """Returns librealsense's one CMake folder; raises BuildError if there is none or several."""
+        found: List[Path] = sorted(self.lib_root.glob("*/cmake/realsense2"))
+        if not found:
+            raise BuildError(f"no librealsense CMake folder under {self.lib_root}; is librealsense2-dev installed?")
+        if len(found) > 1:
+            raise BuildError(f"{len(found)} librealsense CMake folders: {', '.join(map(str, found))}")
+        return found[0]
+
+    def include_dir(self) -> Path:
+        """Links the system's headers into the workspace's build folder and returns the folder to put first."""
+        if not (self.headers / "rs.h").is_file():
+            raise BuildError(f"no librealsense headers at {self.headers}; is librealsense2-dev installed?")
+        include = self.workspace / "build/cnexus_include"
+        include.mkdir(parents=True, exist_ok=True)
+        link = include / "librealsense2"
+        if link.is_symlink() and link.resolve() != self.headers.resolve():
+            link.unlink()
+        if not link.is_symlink():
+            link.symlink_to(self.headers)
+        return include
+
+    def clean(self) -> None:
+        """Removes this repository's packages' build and install folders, leaving the rest of the workspace."""
+        for folder in ("build", "install"):
+            for package in self.packages:
+                path = self.workspace / folder / package
+                if path.exists():
+                    shutil.rmtree(path)
+                    print(f"removed {path}", file=self.output, flush=True)
+
+    def argv(self, include: Path, cmake_dir: Path) -> List[str]:
+        """Returns colcon's command, run after sourcing ROS."""
+        return ["bash", "-c", 'source "$0" && exec colcon build --cmake-args "$@"', str(self.ros_setup),
+                "-DCMAKE_BUILD_TYPE=Release", f"-Drealsense2_DIR={cmake_dir}", "-DPYTHON_EXECUTABLE=/usr/bin/python3",
+                f"-DCMAKE_CXX_FLAGS=-I{include}"]
+
+    def run(self, clean: bool) -> int:
+        """
+        Builds the workspace, first removing this repository's packages' build output if ``clean``.
+
+        Args:
+            clean: Rebuild this repository's packages from scratch.
+        Returns:
+            int: colcon's exit code, or 1 if the robot lacks something the build needs.
+        """
+        try:
+            if not self.ros_setup.is_file():
+                raise BuildError(f"no ROS setup at {self.ros_setup}")
+            cmake_dir = self.cmake_dir()
+            if clean:
+                self.clean()
+            include = self.include_dir()
+        except BuildError as error:
+            print(f"build: {error}", file=self.output, flush=True)
+            return 1
+        return subprocess.run(self.argv(include, cmake_dir), cwd=self.workspace,
+                              env=RosEnvironment.without_conda()).returncode
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """Builds the workspace this checkout is in; constellation-nexus runs it with the old and new commits."""
+    parser = argparse.ArgumentParser(description="Build the colcon workspace holding this checkout.")
+    parser.add_argument("start", help="The commit the checkout was on (unused: colcon rebuilds what changed).")
+    parser.add_argument("end", help="The commit the checkout is now on.")
+    parser.add_argument("--clean", action="store_true", help="Rebuild this repository's packages from scratch.")
+    parser.add_argument("--ros-setup", type=Path, default=Path("/opt/ros/foxy/setup.bash"),
+                        help="The ROS distribution's setup file (default: Foxy's).")
+    args = parser.parse_args(argv)
+    # This file is <workspace>/src/realsense-ros/cnexus/build
+    workspace = Path(__file__).resolve().parents[3]
+    return WorkspaceBuilder(workspace, args.ros_setup).run(clean=args.clean)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

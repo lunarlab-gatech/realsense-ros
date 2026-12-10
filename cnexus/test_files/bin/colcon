@@ -1,0 +1,10 @@
+#!/bin/sh
+# Stands in for colcon: records how it was run, then exits with $CNEXUS_TEST_EXIT
+{
+    echo "cwd=$(pwd)"
+    echo "args=$*"
+    echo "from_ros=${FROM_ROS:-}"
+    echo "conda=${CONDA_PREFIX:-}"
+    echo "asan=${ASAN_OPTIONS:-}"
+} > "$CNEXUS_TEST_LOG"
+exit "${CNEXUS_TEST_EXIT:-0}"

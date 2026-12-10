@@ -1,5 +1,7 @@
 # cnexus
 
+[![cnexus tests](https://github.com/lunarlab-gatech/realsense-ros/actions/workflows/cnexus.yml/badge.svg)](https://github.com/lunarlab-gatech/realsense-ros/actions/workflows/cnexus.yml)
+
 What [constellation-nexus](https://github.com/lunarlab-gatech/constellation-nexus) needs from this
 repository to run its `camera` job. Nothing here is built by colcon (`COLCON_IGNORE`).
 

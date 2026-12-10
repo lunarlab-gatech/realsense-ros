@@ -1,4 +1,5 @@
 from pathlib import Path
+from ros_environment import RosEnvironment
 from typing import Any, ClassVar, Dict, List, Optional, TextIO, Tuple
 import argparse
 import os
@@ -104,17 +105,6 @@ class CameraLauncher:
         steps.append("exec " + " ".join(shlex.quote(word) for word in node))
         return ["bash", "-c", " && ".join(steps)]
 
-    def environment(self) -> Dict[str, str]:
-        """
-        Returns the camera's environment: this one without conda, whose Python would shadow the robot's ROS, and
-        without ASAN_OPTIONS, which Foxy's maliput hooks grow on every source past the environment's size limit.
-        """
-        environment = {name: value for name, value in os.environ.items()
-                       if not name.startswith("CONDA_") and name != "ASAN_OPTIONS"}
-        environment["PATH"] = ":".join(path for path in environment.get("PATH", "").split(":")
-                                       if "conda" not in path and "miniforge" not in path)
-        return environment
-
     def request_stop(self, number: int, frame: Any) -> None:
         """
         Signal handler: sends the camera one Ctrl-C, however many stop signals arrive, to its whole process group
@@ -137,7 +127,7 @@ class CameraLauncher:
         width = self.width()
         self.report(f"starting the {self.robot} camera: {width}x{self.height} at {self.fps:g} fps")
         # Its own session: a terminal's Ctrl-C would otherwise reach it a second time
-        self.process = subprocess.Popen(self.argv(width), env=self.environment(), start_new_session=True)
+        self.process = subprocess.Popen(self.argv(width), env=RosEnvironment.without_conda(), start_new_session=True)
         handlers = {number: signal.signal(number, self.request_stop) for number in (signal.SIGTERM, signal.SIGINT)}
         try:
             while self.process.poll() is None and not self.stopping:

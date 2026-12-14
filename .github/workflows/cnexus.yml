@@ -20,4 +20,4 @@ jobs:
         python-version: ${{ matrix.python }}
     - name: Run the tests
       working-directory: cnexus
-      run: python -m unittest -v test_camera test_build test_ros_environment
+      run: python -m unittest -v test_brightness test_camera test_build test_ros_environment

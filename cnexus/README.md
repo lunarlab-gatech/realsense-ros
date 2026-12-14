@@ -9,6 +9,10 @@ repository to run its `camera` job. Nothing here is built by colcon (`COLCON_IGN
   (aligned to color, 16UC1 millimetres) and `/<robot>/camera_info` at 848x480 and 15 fps, or 640x480 on a
   USB 2.0 link. It depends only on this checkout's colcon workspace and the robot's own install, using only
   Python 3.8's standard library. `python3 camera.py --help` lists its options.
+- `brightness.py` runs beside the camera and checks one color frame every 10 s, subscribing only while it
+  waits for that frame. It prints to the job's output only when the camera's state changes: colour OK,
+  overexposed (over half the pixels blown out, all three colours at 250 or more), or no frame arriving.
+  The camera keeps running whatever happens to the check.
 - `build` builds the colcon workspace holding this checkout (`<workspace>/src/realsense-ros`) on ROS 2 Foxy
   against the robot's system librealsense; constellation-nexus runs it as `cnexus/build [--clean] <old> <new>`
   after moving the checkout to a new commit. ROS ships older librealsense headers that colcon would find first,
@@ -21,5 +25,5 @@ repository to run its `camera` job. Nothing here is built by colcon (`COLCON_IGN
 Tests need neither ROS, colcon nor a camera:
 
 ```bash
-cd cnexus && python3 -m unittest -v test_camera test_build test_ros_environment
+cd cnexus && python3 -m unittest -v test_brightness test_camera test_build test_ros_environment
 ```

@@ -6,6 +6,7 @@ import io
 import os
 import runpy
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -42,7 +43,8 @@ class CameraTestCase(unittest.TestCase):
             (device / "speed").write_text(speed + "\n")
 
     def launcher(self, robot: str = "Go2", dds_config: Optional[Path] = None, stop_wait: float = 5.0) -> CameraLauncher:
-        return CameraLauncher(robot, self.workspace, [self.foxy], "0", dds_config, self.usb, self.output, stop_wait)
+        return CameraLauncher(robot, self.workspace, [self.foxy], "0", dds_config, self.usb, self.output, stop_wait,
+                              str(self.files / "bin/check_python"))
 
 
 class TestWidth(CameraTestCase):
@@ -85,7 +87,8 @@ class TestCommand(CameraTestCase):
             "-r /camera/aligned_depth_to_color/image_raw:=/Go2/depth", argv[2])
 
     def test_without_a_dds_config_and_with_quoting(self):
-        launcher = CameraLauncher("Robot 1", Path("/w s"), [Path("/a b.bash")], "73", None, self.usb, self.output, 5.0)
+        launcher = CameraLauncher("Robot 1", Path("/w s"), [Path("/a b.bash")], "73", None, self.usb, self.output, 5.0,
+                                  "/usr/bin/python3")
         script = launcher.argv(640)[2]
         self.assertTrue(script.startswith("source '/a b.bash' && source '/w s/install/setup.bash' && "
                                           "export ROS_DOMAIN_ID=73 RMW_IMPLEMENTATION=rmw_cyclonedds_cpp && exec "))
@@ -95,16 +98,35 @@ class TestCommand(CameraTestCase):
                                         "-r '/camera/color/camera_info:=/Robot 1/camera_info' "
                                         "-r '/camera/aligned_depth_to_color/image_raw:=/Robot 1/depth'"))
 
+    def test_the_go2s_brightness_check(self):
+        argv = self.launcher(dds_config=Path("cnexus/dds/go2_body_link_cyclonedds.xml")).check_argv()
+        self.assertEqual(["bash", "-c"], argv[:2])
+        self.assertEqual(
+            f"source {self.foxy} && source {self.workspace}/install/setup.bash && "
+            f"export ROS_DOMAIN_ID=0 RMW_IMPLEMENTATION=rmw_cyclonedds_cpp "
+            f"CYCLONEDDS_URI=file://{self.repo}/cnexus/dds/go2_body_link_cyclonedds.xml && "
+            f"exec {self.files}/bin/check_python {self.repo}/cnexus/brightness.py --topic /Go2/rgb", argv[2])
+
+    def test_the_brightness_check_quoted(self):
+        launcher = CameraLauncher("Robot 1", Path("/w s"), [Path("/a b.bash")], "73", None, self.usb, self.output, 5.0,
+                                  "/opt/my python/bin/python3")
+        self.assertTrue(launcher.check_argv()[2].endswith(
+            f"exec '/opt/my python/bin/python3' {self.repo}/cnexus/brightness.py --topic '/Robot 1/rgb'"))
+
+
 class TestRun(CameraTestCase):
     """Runs the launcher with a fake ros2, stopped by SIGTERM as systemd stops a job."""
 
     def run_camera(self, env: Dict[str, str], terms: List[float] = (), stop_wait: float = 5.0) -> int:
         self.log = self.root / "commands.log"
         self.log.touch()
+        self.check_log = self.root / "check.log"
+        self.check_log.touch()
         launcher = self.launcher(stop_wait=stop_wait)
         timers = [threading.Timer(delay, os.kill, (os.getpid(), signal.SIGTERM)) for delay in terms]
         with mock.patch.dict(os.environ, {"PATH": f"{self.files / 'bin'}:/usr/bin:/bin",
                                           "CNEXUS_TEST_LOG": str(self.log), "CNEXUS_TEST_PYTHON": sys.executable,
+                                          "CNEXUS_TEST_CHECK_LOG": str(self.check_log),
                                           **env}):
             for timer in timers:
                 timer.start()
@@ -116,6 +138,14 @@ class TestRun(CameraTestCase):
 
     def logged(self) -> List[str]:
         return self.log.read_text().splitlines()
+
+    def check_logged(self) -> List[str]:
+        return self.check_log.read_text().splitlines()
+
+    def check_is_gone(self) -> None:
+        check = int(next(line for line in self.check_logged() if line.startswith("check=")).split("=")[1])
+        with self.assertRaises(ProcessLookupError):
+            os.kill(check, 0)
 
     def test_a_stop_reaches_the_camera_once_and_it_closes(self):
         before = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
@@ -132,6 +162,37 @@ class TestRun(CameraTestCase):
         self.assertEqual(["starting the Go2 camera: 848x480 at 15 fps", "stopping the camera",
                           "camera stopped"], self.output.getvalue().splitlines())
         self.assertEqual(before, (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)))
+        # The brightness check ran beside it, with the robot's ROS, in a process group of its own, and stopped too
+        checked = self.check_logged()
+        self.assertEqual([f"check {self.repo}/cnexus/brightness.py --topic /Go2/rgb", "FROM_FOXY=1"], checked[:2])
+        self.assertNotEqual(f"group={os.getpgrp()}", checked[2])
+        self.check_is_gone()
+
+    def test_the_brightness_check_starts_after_the_camera(self):
+        started: List[str] = []
+        real_popen = subprocess.Popen
+
+        def popen(argv: List[str], **kwargs) -> subprocess.Popen:
+            started.append("camera" if "ros2 run" in argv[2] else "check" if "brightness.py" in argv[2] else argv[2])
+            return real_popen(argv, **kwargs)
+
+        with mock.patch("subprocess.Popen", side_effect=popen):
+            self.assertEqual(0, self.run_camera({}, terms=[0.5]))
+        self.assertEqual(["camera", "check"], started)
+
+    def test_a_failing_brightness_check_leaves_the_camera_running(self):
+        self.assertEqual(0, self.run_camera({"CNEXUS_TEST_CHECK_EARLY": "1"}, terms=[1.0]))
+        self.assertEqual(["starting the Go2 camera: 848x480 at 15 fps",
+                          "the brightness check stopped (exit 1); the camera keeps running",
+                          "stopping the camera", "camera stopped"], self.output.getvalue().splitlines())
+
+    def test_a_brightness_check_that_will_not_stop_is_killed(self):
+        self.assertEqual(0, self.run_camera({"CNEXUS_TEST_CHECK_STUCK": "1"}, terms=[0.5], stop_wait=0.5))
+        self.check_is_gone()
+
+    def test_a_camera_that_exits_by_itself_stops_the_brightness_check(self):
+        self.assertEqual(4, self.run_camera({"CNEXUS_TEST_EARLY": "4", "CNEXUS_TEST_CHECK_STUCK": "1"}))
+        self.check_is_gone()
 
     def test_ros2s_answer_to_the_interrupt_is_a_clean_stop(self):
         self.assertEqual(0, self.run_camera({"CNEXUS_TEST_EXIT": "2"}, terms=[0.5]))
@@ -165,9 +226,10 @@ class TestMain(CameraTestCase):
         launcher = run.call_args.args[0]
         self.assertEqual(5, code)
         self.assertEqual(("Go2", self.workspace, [Path("/opt/ros/foxy/setup.bash"), Path("/c/setup.bash")], "0",
-                          Path("cnexus/dds/go2_body_link_cyclonedds.xml"), Path("/sys/bus/usb/devices"), 30.0),
+                          Path("cnexus/dds/go2_body_link_cyclonedds.xml"), Path("/sys/bus/usb/devices"), 30.0,
+                          sys.executable),
                          (launcher.robot, launcher.workspace, launcher.setups, launcher.domain, launcher.dds_config,
-                          launcher.usb_devices, launcher.stop_wait))
+                          launcher.usb_devices, launcher.stop_wait, launcher.python))
 
     def test_defaults(self):
         with mock.patch.object(CameraLauncher, "run", autospec=True, return_value=0) as run:

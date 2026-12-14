@@ -15,8 +15,9 @@ class CameraLauncher:
     Runs a RealSense camera for one robot until SIGTERM (as systemd stops a job) or Ctrl-C, publishing color as
     ``/<robot>/rgb``, depth aligned to color as ``/<robot>/depth`` (16UC1, millimetres) and the color intrinsics,
     which aligned depth shares, as ``/<robot>/camera_info``. It streams 848x480 at 15 fps, the D455's widest
-    480-line color mode, or 640x480 on a USB 2.0 link, which cannot carry that. Uses only the standard library
-    and Python 3.8, as it runs on the robot's system Python.
+    480-line color mode, or 640x480 on a USB 2.0 link, which cannot carry that. Beside it runs ``brightness.py``,
+    which warns when color frames are overexposed; the camera keeps running whatever happens to that check.
+    Uses only the standard library and Python 3.8, as it runs on the robot's system Python.
 
     Attributes:
         robot: The robot's name in its topics, e.g. ``"Go2"``.
@@ -26,9 +27,12 @@ class CameraLauncher:
         dds_config: A CycloneDDS configuration in this repository, relative to it; None for DDS's defaults.
         usb_devices: Where the kernel lists USB devices, to read the camera's link speed.
         output: Where the launcher reports.
-        stop_wait: Seconds the camera gets to stop before it is killed.
+        stop_wait: Seconds the camera, and then the brightness check, get to stop before being killed.
+        python: The robot's system Python, which runs the brightness check with the robot's ROS.
         stopping: Whether a stop was asked for.
         process: The running camera; None before it starts.
+        check: The running brightness check; None before it starts.
+        check_ended: Whether the brightness check's own exit has been reported.
     """
 
     vendor: ClassVar[str] = "8086"  # Intel
@@ -46,11 +50,14 @@ class CameraLauncher:
     usb_devices: Path
     output: TextIO
     stop_wait: float
+    python: str
     stopping: bool
     process: Optional[subprocess.Popen]
+    check: Optional[subprocess.Popen]
+    check_ended: bool
 
     def __init__(self, robot: str, workspace: Path, setups: List[Path], domain: str, dds_config: Optional[Path],
-                 usb_devices: Path, output: TextIO, stop_wait: float):
+                 usb_devices: Path, output: TextIO, stop_wait: float, python: str):
         self.robot = robot
         self.workspace = workspace
         self.setups = setups
@@ -59,8 +66,11 @@ class CameraLauncher:
         self.usb_devices = usb_devices
         self.output = output
         self.stop_wait = stop_wait
+        self.python = python
         self.stopping = False
         self.process = None
+        self.check = None
+        self.check_ended = False
 
     def report(self, text: str) -> None:
         """Writes one line of the launcher's report."""
@@ -80,8 +90,8 @@ class CameraLauncher:
                 return 640
         return 848
 
-    def argv(self, width: int) -> List[str]:
-        """Returns the command that runs the camera node at ``width``."""
+    def ros_steps(self) -> List[str]:
+        """Returns the shell steps that set up the robot's ROS: its setup scripts, then the domain and DDS."""
         steps = [f"source {shlex.quote(str(setup))}" for setup in self.setups]
         steps.append(f"source {shlex.quote(str(self.workspace / 'install/setup.bash'))}")
         exports = [f"ROS_DOMAIN_ID={shlex.quote(self.domain)}", "RMW_IMPLEMENTATION=rmw_cyclonedds_cpp"]
@@ -89,6 +99,17 @@ class CameraLauncher:
             repo = Path(__file__).resolve().parents[1]
             exports.append(f"CYCLONEDDS_URI=file://{shlex.quote(str(repo / self.dds_config))}")
         steps.append("export " + " ".join(exports))
+        return steps
+
+    def check_argv(self) -> List[str]:
+        """Returns the command that runs the brightness check on the robot's color topic."""
+        check = [self.python, str(Path(__file__).resolve().parent / "brightness.py"), "--topic", f"/{self.robot}/rgb"]
+        steps = self.ros_steps() + ["exec " + " ".join(shlex.quote(word) for word in check)]
+        return ["bash", "-c", " && ".join(steps)]
+
+    def argv(self, width: int) -> List[str]:
+        """Returns the command that runs the camera node at ``width``."""
+        steps = self.ros_steps()
         size = []
         for stream in ("color", "depth"):
             size += ["-p", f"{stream}_width:={width}", "-p", f"{stream}_height:={self.height}",
@@ -116,6 +137,23 @@ class CameraLauncher:
         self.report("stopping the camera")
         os.killpg(self.process.pid, signal.SIGINT)
 
+    def watch_check(self) -> None:
+        """Reports, once, a brightness check that exited by itself; the camera keeps running."""
+        if not self.check_ended and self.check.poll() is not None:
+            self.check_ended = True
+            self.report(f"the brightness check stopped (exit {self.check.returncode}); the camera keeps running")
+
+    def stop_check(self) -> None:
+        """Stops the brightness check if it is still running, killing it if it does not stop in time."""
+        if self.check.poll() is not None:
+            return
+        os.killpg(self.check.pid, signal.SIGTERM)
+        try:
+            self.check.wait(self.stop_wait)
+        except subprocess.TimeoutExpired:
+            os.killpg(self.check.pid, signal.SIGKILL)
+            self.check.wait()
+
     def run(self) -> int:
         """
         Runs the camera until stopped or until it exits by itself.
@@ -128,9 +166,11 @@ class CameraLauncher:
         self.report(f"starting the {self.robot} camera: {width}x{self.height} at {self.fps:g} fps")
         # Its own session: a terminal's Ctrl-C would otherwise reach it a second time
         self.process = subprocess.Popen(self.argv(width), env=RosEnvironment.without_conda(), start_new_session=True)
+        self.check = subprocess.Popen(self.check_argv(), env=RosEnvironment.without_conda(), start_new_session=True)
         handlers = {number: signal.signal(number, self.request_stop) for number in (signal.SIGTERM, signal.SIGINT)}
         try:
             while self.process.poll() is None and not self.stopping:
+                self.watch_check()
                 time.sleep(0.05)
             if self.stopping:
                 try:
@@ -141,6 +181,7 @@ class CameraLauncher:
                     self.report(f"still running after {self.stop_wait:g} s: killed the camera")
                     return 1
         finally:
+            self.stop_check()
             for number, handler in handlers.items():
                 signal.signal(number, handler)
         code = self.process.returncode
@@ -172,7 +213,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--dds-config", type=Path, help="a CycloneDDS configuration, relative to this repository")
     args = parser.parse_args(argv)
     return CameraLauncher(args.robot, args.workspace, args.setups, args.domain, args.dds_config,
-                          Path("/sys/bus/usb/devices"), sys.stdout, 30.0).run()
+                          Path("/sys/bus/usb/devices"), sys.stdout, 30.0, sys.executable).run()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Stands in for the robot's system Python running the brightness check, keeping this process
+exec "$CNEXUS_TEST_PYTHON" "$(dirname "$0")/../fake_check.py" "$@"

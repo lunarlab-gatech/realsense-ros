@@ -17,6 +17,7 @@ class CameraLauncher:
     which aligned depth shares, as ``/<robot>/camera_info``. It streams 848x480 at 15 fps, the D455's widest
     480-line color mode, or 640x480 on a USB 2.0 link, which cannot carry that. Beside it runs ``brightness.py``,
     which warns when color frames are overexposed; the camera keeps running whatever happens to that check.
+    Color uses auto-exposure, or a fixed exposure with auto-exposure off.
     Uses only the standard library and Python 3.8, as it runs on the robot's system Python.
 
     Attributes:
@@ -29,6 +30,7 @@ class CameraLauncher:
         output: Where the launcher reports.
         stop_wait: Seconds the camera, and then the brightness check, get to stop before being killed.
         python: The robot's system Python, which runs the brightness check with the robot's ROS.
+        exposure: The color camera's fixed exposure, in units of 0.1 ms; None for auto-exposure.
         stopping: Whether a stop was asked for.
         process: The running camera; None before it starts.
         check: The running brightness check; None before it starts.
@@ -51,13 +53,14 @@ class CameraLauncher:
     output: TextIO
     stop_wait: float
     python: str
+    exposure: Optional[int]
     stopping: bool
     process: Optional[subprocess.Popen]
     check: Optional[subprocess.Popen]
     check_ended: bool
 
     def __init__(self, robot: str, workspace: Path, setups: List[Path], domain: str, dds_config: Optional[Path],
-                 usb_devices: Path, output: TextIO, stop_wait: float, python: str):
+                 usb_devices: Path, output: TextIO, stop_wait: float, python: str, exposure: Optional[int]):
         self.robot = robot
         self.workspace = workspace
         self.setups = setups
@@ -67,6 +70,7 @@ class CameraLauncher:
         self.output = output
         self.stop_wait = stop_wait
         self.python = python
+        self.exposure = exposure
         self.stopping = False
         self.process = None
         self.check = None
@@ -110,6 +114,8 @@ class CameraLauncher:
     def argv(self, width: int) -> List[str]:
         """Returns the command that runs the camera node at ``width``."""
         steps = self.ros_steps()
+        exposure = [] if self.exposure is None else [
+            "-p", "rgb_camera.enable_auto_exposure:=false", "-p", f"rgb_camera.exposure:={self.exposure}"]
         size = []
         for stream in ("color", "depth"):
             size += ["-p", f"{stream}_width:={width}", "-p", f"{stream}_height:={self.height}",
@@ -119,7 +125,7 @@ class CameraLauncher:
                  "-r", "__ns:=/camera", "-r", "__node:=camera", "-p", "initial_reset:=true",
                  "-p", "enable_color:=true", "-p", "enable_depth:=true", "-p", "align_depth:=true",
                  "-p", "enable_infra1:=false", "-p", "enable_infra2:=false",
-                 "-p", "enable_gyro:=false", "-p", "enable_accel:=false"] + size +
+                 "-p", "enable_gyro:=false", "-p", "enable_accel:=false"] + exposure + size +
                 ["-r", f"/camera/color/image_raw:=/{self.robot}/rgb",
                  "-r", f"/camera/color/camera_info:=/{self.robot}/camera_info",
                  "-r", f"/camera/aligned_depth_to_color/image_raw:=/{self.robot}/depth"])
@@ -163,7 +169,8 @@ class CameraLauncher:
                 otherwise its own exit code.
         """
         width = self.width()
-        self.report(f"starting the {self.robot} camera: {width}x{self.height} at {self.fps:g} fps")
+        exposure = "auto-exposure" if self.exposure is None else f"exposure {self.exposure}"
+        self.report(f"starting the {self.robot} camera: {width}x{self.height} at {self.fps:g} fps, {exposure}")
         # Its own session: a terminal's Ctrl-C would otherwise reach it a second time
         self.process = subprocess.Popen(self.argv(width), env=RosEnvironment.without_conda(), start_new_session=True)
         self.check = subprocess.Popen(self.check_argv(), env=RosEnvironment.without_conda(), start_new_session=True)
@@ -195,6 +202,18 @@ class CameraLauncher:
         return 0
 
 
+def exposure_value(text: str) -> int:
+    """
+    Parses ``--exposure``: a whole number of 0.1 ms from 1 to 10000, the D455's color exposure range.
+
+    Raises:
+        argparse.ArgumentTypeError: For anything else.
+    """
+    if not text.isdigit() or not 1 <= int(text) <= 10000:
+        raise argparse.ArgumentTypeError(f"exposure must be a whole number from 1 to 10000, not {text!r}")
+    return int(text)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     """
     Runs one robot's camera until stopped; constellation-nexus's ``camera`` job runs it in this checkout.
@@ -211,9 +230,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="a setup script to source first, e.g. the robot's ROS (repeatable, in order)")
     parser.add_argument("--domain", required=True, help="the ROS domain to publish on")
     parser.add_argument("--dds-config", type=Path, help="a CycloneDDS configuration, relative to this repository")
+    parser.add_argument("--exposure", type=exposure_value,
+                        help="a fixed color exposure in units of 0.1 ms (1-10000), turning auto-exposure off")
+    parser.add_argument("--auto-exposure", action="store_true", help="use auto-exposure, even with --exposure")
     args = parser.parse_args(argv)
     return CameraLauncher(args.robot, args.workspace, args.setups, args.domain, args.dds_config,
-                          Path("/sys/bus/usb/devices"), sys.stdout, 30.0, sys.executable).run()
+                          Path("/sys/bus/usb/devices"), sys.stdout, 30.0, sys.executable,
+                          None if args.auto_exposure else args.exposure).run()
 
 
 if __name__ == "__main__":

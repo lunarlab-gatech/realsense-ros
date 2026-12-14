@@ -42,9 +42,10 @@ class CameraTestCase(unittest.TestCase):
         if speed is not None:
             (device / "speed").write_text(speed + "\n")
 
-    def launcher(self, robot: str = "Go2", dds_config: Optional[Path] = None, stop_wait: float = 5.0) -> CameraLauncher:
+    def launcher(self, robot: str = "Go2", dds_config: Optional[Path] = None, stop_wait: float = 5.0,
+                 exposure: Optional[int] = None) -> CameraLauncher:
         return CameraLauncher(robot, self.workspace, [self.foxy], "0", dds_config, self.usb, self.output, stop_wait,
-                              str(self.files / "bin/check_python"))
+                              str(self.files / "bin/check_python"), exposure)
 
 
 class TestWidth(CameraTestCase):
@@ -88,7 +89,7 @@ class TestCommand(CameraTestCase):
 
     def test_without_a_dds_config_and_with_quoting(self):
         launcher = CameraLauncher("Robot 1", Path("/w s"), [Path("/a b.bash")], "73", None, self.usb, self.output, 5.0,
-                                  "/usr/bin/python3")
+                                  "/usr/bin/python3", None)
         script = launcher.argv(640)[2]
         self.assertTrue(script.startswith("source '/a b.bash' && source '/w s/install/setup.bash' && "
                                           "export ROS_DOMAIN_ID=73 RMW_IMPLEMENTATION=rmw_cyclonedds_cpp && exec "))
@@ -97,6 +98,15 @@ class TestCommand(CameraTestCase):
         self.assertTrue(script.endswith("-r '/camera/color/image_raw:=/Robot 1/rgb' "
                                         "-r '/camera/color/camera_info:=/Robot 1/camera_info' "
                                         "-r '/camera/aligned_depth_to_color/image_raw:=/Robot 1/depth'"))
+
+    def test_a_fixed_exposure_turns_auto_exposure_off(self):
+        script = self.launcher(exposure=80).argv(848)[2]
+        self.assertIn("-p enable_gyro:=false -p enable_accel:=false "
+                      "-p rgb_camera.enable_auto_exposure:=false -p rgb_camera.exposure:=80 "
+                      "-p color_width:=848 ", script)
+
+    def test_auto_exposure_sets_no_exposure(self):
+        self.assertNotIn("rgb_camera", self.launcher(exposure=None).argv(848)[2])
 
     def test_the_go2s_brightness_check(self):
         argv = self.launcher(dds_config=Path("cnexus/dds/go2_body_link_cyclonedds.xml")).check_argv()
@@ -109,7 +119,7 @@ class TestCommand(CameraTestCase):
 
     def test_the_brightness_check_quoted(self):
         launcher = CameraLauncher("Robot 1", Path("/w s"), [Path("/a b.bash")], "73", None, self.usb, self.output, 5.0,
-                                  "/opt/my python/bin/python3")
+                                  "/opt/my python/bin/python3", None)
         self.assertTrue(launcher.check_argv()[2].endswith(
             f"exec '/opt/my python/bin/python3' {self.repo}/cnexus/brightness.py --topic '/Robot 1/rgb'"))
 
@@ -117,12 +127,13 @@ class TestCommand(CameraTestCase):
 class TestRun(CameraTestCase):
     """Runs the launcher with a fake ros2, stopped by SIGTERM as systemd stops a job."""
 
-    def run_camera(self, env: Dict[str, str], terms: List[float] = (), stop_wait: float = 5.0) -> int:
+    def run_camera(self, env: Dict[str, str], terms: List[float] = (), stop_wait: float = 5.0,
+                   exposure: Optional[int] = None) -> int:
         self.log = self.root / "commands.log"
         self.log.touch()
         self.check_log = self.root / "check.log"
         self.check_log.touch()
-        launcher = self.launcher(stop_wait=stop_wait)
+        launcher = self.launcher(stop_wait=stop_wait, exposure=exposure)
         timers = [threading.Timer(delay, os.kill, (os.getpid(), signal.SIGTERM)) for delay in terms]
         with mock.patch.dict(os.environ, {"PATH": f"{self.files / 'bin'}:/usr/bin:/bin",
                                           "CNEXUS_TEST_LOG": str(self.log), "CNEXUS_TEST_PYTHON": sys.executable,
@@ -159,7 +170,7 @@ class TestRun(CameraTestCase):
         self.assertEqual(["FROM_FOXY=1", "ROS_DOMAIN_ID=0", "CONDA_PREFIX=<unset>"], logged[1:4])
         # Its own process group: a terminal's Ctrl-C must not reach it a second time
         self.assertNotEqual(f"group={os.getpgrp()}", logged[4])
-        self.assertEqual(["starting the Go2 camera: 848x480 at 15 fps", "stopping the camera",
+        self.assertEqual(["starting the Go2 camera: 848x480 at 15 fps, auto-exposure", "stopping the camera",
                           "camera stopped"], self.output.getvalue().splitlines())
         self.assertEqual(before, (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)))
         # The brightness check ran beside it, with the robot's ROS, in a process group of its own, and stopped too
@@ -182,7 +193,7 @@ class TestRun(CameraTestCase):
 
     def test_a_failing_brightness_check_leaves_the_camera_running(self):
         self.assertEqual(0, self.run_camera({"CNEXUS_TEST_CHECK_EARLY": "1"}, terms=[1.0]))
-        self.assertEqual(["starting the Go2 camera: 848x480 at 15 fps",
+        self.assertEqual(["starting the Go2 camera: 848x480 at 15 fps, auto-exposure",
                           "the brightness check stopped (exit 1); the camera keeps running",
                           "stopping the camera", "camera stopped"], self.output.getvalue().splitlines())
 
@@ -193,6 +204,10 @@ class TestRun(CameraTestCase):
     def test_a_camera_that_exits_by_itself_stops_the_brightness_check(self):
         self.assertEqual(4, self.run_camera({"CNEXUS_TEST_EARLY": "4", "CNEXUS_TEST_CHECK_STUCK": "1"}))
         self.check_is_gone()
+
+    def test_the_report_names_a_fixed_exposure(self):
+        self.assertEqual(0, self.run_camera({}, terms=[0.5], exposure=80))
+        self.assertEqual("starting the Go2 camera: 848x480 at 15 fps, exposure 80", self.output.getvalue().splitlines()[0])
 
     def test_ros2s_answer_to_the_interrupt_is_a_clean_stop(self):
         self.assertEqual(0, self.run_camera({"CNEXUS_TEST_EXIT": "2"}, terms=[0.5]))
@@ -227,15 +242,37 @@ class TestMain(CameraTestCase):
         self.assertEqual(5, code)
         self.assertEqual(("Go2", self.workspace, [Path("/opt/ros/foxy/setup.bash"), Path("/c/setup.bash")], "0",
                           Path("cnexus/dds/go2_body_link_cyclonedds.xml"), Path("/sys/bus/usb/devices"), 30.0,
-                          sys.executable),
+                          sys.executable, None),
                          (launcher.robot, launcher.workspace, launcher.setups, launcher.domain, launcher.dds_config,
-                          launcher.usb_devices, launcher.stop_wait, launcher.python))
+                          launcher.usb_devices, launcher.stop_wait, launcher.python, launcher.exposure))
 
     def test_defaults(self):
         with mock.patch.object(CameraLauncher, "run", autospec=True, return_value=0) as run:
             main(["--robot", "Go2", "--workspace", "/w", "--domain", "0"])
         launcher = run.call_args.args[0]
         self.assertEqual(([], None), (launcher.setups, launcher.dds_config))
+
+    def exposure_of(self, options: List[str]) -> Optional[int]:
+        with mock.patch.object(CameraLauncher, "run", autospec=True, return_value=0) as run:
+            main(["--robot", "Go2", "--workspace", "/w", "--domain", "0"] + options)
+        return run.call_args.args[0].exposure
+
+    def test_a_fixed_exposure(self):
+        self.assertEqual(80, self.exposure_of(["--exposure", "80"]))
+        self.assertEqual(1, self.exposure_of(["--exposure", "1"]))
+        self.assertEqual(10000, self.exposure_of(["--exposure", "10000"]))
+
+    def test_auto_exposure_wins_over_a_fixed_exposure(self):
+        self.assertIsNone(self.exposure_of(["--exposure", "80", "--auto-exposure"]))
+        self.assertIsNone(self.exposure_of(["--auto-exposure"]))
+
+    def test_exposures_out_of_range_are_refused(self):
+        for value in ("0", "10001", "eighty", "-5"):
+            with self.subTest(value=value), mock.patch("sys.stderr", io.StringIO()) as err, \
+                    self.assertRaises(SystemExit) as exit_context:
+                main(["--robot", "Go2", "--workspace", "/w", "--domain", "0", "--exposure", value])
+            self.assertEqual(2, exit_context.exception.code)
+            self.assertIn("exposure must be a whole number from 1 to 10000", err.getvalue())
 
     def test_runs_as_a_script(self):
         with mock.patch("sys.argv", ["camera.py", "--help"]), mock.patch("sys.stdout", io.StringIO()) as out, \
